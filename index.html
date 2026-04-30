@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <title>LAZ/LAS Three.js Viewer</title>
+  <style>
+    body { margin: 0; overflow: hidden; font-family: sans-serif; }
+    #ui {
+      position: fixed; left: 12px; top: 12px; z-index: 10;
+      background: #0008; color: white; padding: 12px; border-radius: 8px;
+    }
+    #drop {
+      position: fixed; inset: 0; display: grid; place-items: center;
+      color: white; background: #111; font-size: 22px;
+    }
+  </style>
+</head>
+<body>
+<div id="ui">
+  <div>LAZ/LASをドロップ</div>
+  <label>最大点数 <input id="maxpts" type="number" value="2000000" step="100000"></label>
+  <div id="status">待機中</div>
+</div>
+<div id="drop">ここに .laz / .las をドロップ</div>
+
+<script type="module">
+import * as THREE from "https://esm.sh/three@0.164.1";
+import { OrbitControls } from "https://esm.sh/three@0.164.1/examples/jsm/controls/OrbitControls.js";
+import { parse } from "https://esm.sh/@loaders.gl/core@4.3.4";
+import { LASLoader } from "https://esm.sh/@loaders.gl/las@4.3.4";
+
+const status = document.getElementById("status");
+const drop = document.getElementById("drop");
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x202020);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 100000);
+camera.position.set(0, -20, 10);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(devicePixelRatio);
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+scene.add(new THREE.AxesHelper(5));
+
+let pointsObj = null;
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+function getAttr(data, names) {
+  const attrs = data.attributes || {};
+  for (const name of names) {
+    const a = attrs[name] || attrs[name.toLowerCase()];
+    if (a) return a.value || a.array || a;
+  }
+  for (const name of names) {
+    if (data[name]) return data[name];
+  }
+  return null;
+}
+
+function normalizePositions(src, maxPoints) {
+  const total = Math.floor(src.length / 3);
+  const step = Math.max(1, Math.ceil(total / maxPoints));
+  const count = Math.floor(total / step);
+
+  const out = new Float32Array(count * 3);
+
+  let cx = 0, cy = 0, cz = 0;
+  for (let i = 0, j = 0; i < total; i += step, j++) {
+    const x = src[i * 3];
+    const y = src[i * 3 + 1];
+    const z = src[i * 3 + 2];
+    out[j * 3] = x;
+    out[j * 3 + 1] = y;
+    out[j * 3 + 2] = z;
+    cx += x; cy += y; cz += z;
+  }
+
+  cx /= count; cy /= count; cz /= count;
+
+  for (let i = 0; i < count; i++) {
+    out[i * 3] -= cx;
+    out[i * 3 + 1] -= cy;
+    out[i * 3 + 2] -= cz;
+  }
+
+  return { positions: out, count };
+}
+
+function normalizeColors(src, count, step) {
+  if (!src) return null;
+
+  const out = new Float32Array(count * 3);
+  const max = src instanceof Uint16Array ? 65535 : 255;
+
+  for (let i = 0, j = 0; j < count; i += step, j++) {
+    out[j * 3] = src[i * 3] / max;
+    out[j * 3 + 1] = src[i * 3 + 1] / max;
+    out[j * 3 + 2] = src[i * 3 + 2] / max;
+  }
+
+  return out;
+}
+
+async function loadLAS(file) {
+  status.textContent = "読み込み中...";
+  drop.style.display = "none";
+
+  const maxPoints = Number(document.getElementById("maxpts").value || 2000000);
+
+  // 2.3GB級はメモリをかなり使います
+  const arrayBuffer = await file.arrayBuffer();
+
+  status.textContent = "LAZ/LAS展開中...";
+  const data = await parse(arrayBuffer, LASLoader, {
+    las: {
+      colorDepth: "auto",
+      skip: 1
+    }
+  });
+
+  const rawPos = getAttr(data, ["POSITION", "positions", "POSITION_0"]);
+  const rawCol = getAttr(data, ["COLOR_0", "COLOR", "colors"]);
+
+  if (!rawPos) {
+    console.log(data);
+    throw new Error("POSITION属性が見つかりません");
+  }
+
+  const total = Math.floor(rawPos.length / 3);
+  const step = Math.max(1, Math.ceil(total / maxPoints));
+
+  status.textContent = `点群生成中... 元点数 ${total.toLocaleString()} / step ${step}`;
+
+  const { positions, count } = normalizePositions(rawPos, maxPoints);
+  const colors = normalizeColors(rawCol, count, step);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+  const material = new THREE.PointsMaterial({
+    size: 0.03,
+    sizeAttenuation: true,
+    vertexColors: !!colors
+  });
+
+  if (colors) {
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  } else {
+    material.color.set(0xffffff);
+  }
+
+  if (pointsObj) {
+    scene.remove(pointsObj);
+    pointsObj.geometry.dispose();
+    pointsObj.material.dispose();
+  }
+
+  pointsObj = new THREE.Points(geometry, material);
+  scene.add(pointsObj);
+
+  geometry.computeBoundingSphere();
+  const r = geometry.boundingSphere.radius || 10;
+  camera.position.set(0, -r * 1.8, r * 0.8);
+  controls.target.set(0, 0, 0);
+  controls.update();
+
+  status.textContent = `表示中: ${count.toLocaleString()} 点 / 元 ${total.toLocaleString()} 点`;
+}
+
+for (const ev of ["dragenter", "dragover"]) {
+  window.addEventListener(ev, e => {
+    e.preventDefault();
+    drop.style.display = "grid";
+  });
+}
+
+window.addEventListener("drop", async e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+
+  try {
+    await loadLAS(file);
+  } catch (err) {
+    console.error(err);
+    status.textContent = "エラー: " + err.message;
+    drop.style.display = "grid";
+  }
+});
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
